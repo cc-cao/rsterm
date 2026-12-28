@@ -6,8 +6,11 @@ use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WP
 use windows::Win32::Graphics::Dwm::{
     DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMSBT_TABBEDWINDOW, DWMSBT_TRANSIENTWINDOW,
     DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -18,7 +21,7 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::Memory::{GLOBAL_ALLOC_FLAGS, GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::UI::Controls::MARGINS;
-use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
@@ -26,13 +29,16 @@ use windows::Win32::UI::Shell::{
     FileSaveDialog, IFileOpenDialog, IFileSaveDialog, SIGDN_FILESYSPATH, SetWindowSubclass,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GWL_STYLE, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HHOOK, HTBOTTOM,
-    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed,
-    KillTimer, MSLLHOOKSTRUCT, NCCALCSIZE_PARAMS, SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    GetWindowThreadProcessId, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, WindowFromPoint,
-    UnhookWindowsHookEx, WH_MOUSE_LL, WM_CLOSE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE,
-    WM_NCHITTEST, WM_NCPAINT, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+    CallNextHookEx, GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HHOOK,
+    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed,
+    KillTimer, MINMAXINFO, MSLLHOOKSTRUCT, NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_RESTORED,
+    SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    GetWindowThreadProcessId, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_CLOSE, WM_GETMINMAXINFO, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST,
+    WM_NCPAINT, WM_SIZE, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+    WindowFromPoint,
 };
 use windows::core::{BOOL, HSTRING, PCWSTR};
 
@@ -154,6 +160,37 @@ pub fn unregister_wheel_callback(hwnd_raw: *mut c_void) {
     }
 }
 
+unsafe fn frame_insets(hwnd: HWND) -> (i32, i32, i32, i32) {
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let style = WINDOW_STYLE(unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32);
+    let ex_style = WINDOW_EX_STYLE(unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32);
+    let mut adj = RECT::default();
+    if unsafe { AdjustWindowRectExForDpi(&mut adj, style, false, ex_style, dpi) }.is_ok() {
+        (-adj.left, -adj.top, adj.right, adj.bottom)
+    } else {
+        let pad = unsafe { GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) };
+        let cx = unsafe { GetSystemMetricsForDpi(SM_CXFRAME, dpi) } + pad;
+        let cy = unsafe { GetSystemMetricsForDpi(SM_CYFRAME, dpi) } + pad;
+        (cx, cy, cx, cy)
+    }
+}
+
+unsafe fn set_corner_preference(hwnd: HWND, maximized: bool) {
+    let corner: DWM_WINDOW_CORNER_PREFERENCE = if maximized {
+        DWMWCP_DONOTROUND
+    } else {
+        DWMWCP_ROUND
+    };
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+            size_of_val(&corner) as u32,
+        )
+    };
+}
+
 unsafe extern "system" fn borderless_subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -165,23 +202,59 @@ unsafe extern "system" fn borderless_subclass_proc(
     match msg {
         WM_NCPAINT => LRESULT(0),
         WM_NCACTIVATE => unsafe { DefSubclassProc(hwnd, msg, wparam, LPARAM(-1)) },
+        WM_GETMINMAXINFO => {
+            let res = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+            if lparam.0 != 0 {
+                let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                let mut mi = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if unsafe { GetMonitorInfoW(monitor, &mut mi).as_bool() } {
+                    let (left, top, right, bottom) = unsafe { frame_insets(hwnd) };
+                    let mmi = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+                    mmi.ptMaxPosition.x = (mi.rcWork.left - mi.rcMonitor.left) - left;
+                    mmi.ptMaxPosition.y = (mi.rcWork.top - mi.rcMonitor.top) - top;
+                    mmi.ptMaxSize.x = (mi.rcWork.right - mi.rcWork.left) + left + right;
+                    mmi.ptMaxSize.y = (mi.rcWork.bottom - mi.rcWork.top) + top + bottom;
+                }
+            }
+            res
+        }
         WM_NCCALCSIZE => {
             if wparam.0 != 0 {
                 let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
                 if zoomed {
                     let params = unsafe { &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS) };
-                    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-                    let pad = unsafe { GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) };
-                    let cx = unsafe { GetSystemMetricsForDpi(SM_CXFRAME, dpi) } + pad;
-                    let cy = unsafe { GetSystemMetricsForDpi(SM_CYFRAME, dpi) } + pad;
-                    params.rgrc[0].left += cx;
-                    params.rgrc[0].top += cy;
-                    params.rgrc[0].right -= cx;
-                    params.rgrc[0].bottom -= cy;
+                    let monitor = unsafe {
+                        MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONEAREST)
+                    };
+                    let mut mi = MONITORINFO {
+                        cbSize: size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if unsafe { GetMonitorInfoW(monitor, &mut mi).as_bool() } {
+                        params.rgrc[0] = mi.rcWork;
+                    } else {
+                        let (left, top, right, bottom) = unsafe { frame_insets(hwnd) };
+                        params.rgrc[0].left += left;
+                        params.rgrc[0].top += top;
+                        params.rgrc[0].right -= right;
+                        params.rgrc[0].bottom -= bottom;
+                    }
                 }
                 return LRESULT(0);
             }
             unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+        }
+        WM_SIZE => {
+            let res = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+            if wparam.0 == SIZE_MAXIMIZED as usize {
+                unsafe { set_corner_preference(hwnd, true) };
+            } else if wparam.0 == SIZE_RESTORED as usize {
+                unsafe { set_corner_preference(hwnd, false) };
+            }
+            res
         }
         WM_NCHITTEST => {
             let hit = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
@@ -224,13 +297,7 @@ pub fn make_window_borderless(hwnd_raw: *mut c_void, mica_alt: bool) {
             (&dark as *const BOOL).cast(),
             size_of::<BOOL>() as u32,
         );
-        let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
-            size_of_val(&corner) as u32,
-        );
+        set_corner_preference(hwnd, IsZoomed(hwnd).as_bool());
         let margins = MARGINS {
             cxLeftWidth: -1,
             cxRightWidth: -1,
