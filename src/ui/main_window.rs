@@ -32,6 +32,15 @@ const TAB_TARGET_WIDTH: f64 = 152.0;
 const QUICK_PANEL_WIDTH: f64 = 276.0;
 const CURSOR_BLINK_MS: u128 = 530;
 
+fn quick_cmd_preview(command: &str) -> String {
+    command
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 enum BgEvent {
     Wheel(i16, i32, i32),
     PtyData { tab_id: String, bytes: Vec<u8> },
@@ -1552,6 +1561,7 @@ impl MainWindow {
             let del_id = q.id.clone();
             let paste_id = q.id.clone();
             let run_id = q.id.clone();
+            let preview = quick_cmd_preview(&q.command);
             Border::new()
                 .margin(Thickness::new(8.0, 2.0, 8.0, 2.0))
                 .corner_radius(CornerRadius::uniform(7.0))
@@ -1569,6 +1579,10 @@ impl MainWindow {
                                     .text(&q.name)
                                     .font_size(12.0)
                                     .foreground(Brush::Solid(pal.text_primary))
+                                    .margin(Thickness::new(0.0, 0.0, 6.0, 0.0))
+                                    .text_wrapping(TextWrapping::NoWrap)
+                                    .text_trimming(TextTrimming::CharacterEllipsis)
+                                    .max_lines(1)
                                     .vertical_alignment(VerticalAlignment::Center),
                                 StackPanel::new()
                                     .grid_column(1)
@@ -1583,10 +1597,12 @@ impl MainWindow {
                                     )),
                             )),
                         TextBlock::new()
-                            .text(&q.command)
+                            .text(&preview)
                             .font_size(11.0)
                             .foreground(Brush::Solid(pal.text_muted))
-                            .text_wrapping(TextWrapping::NoWrap),
+                            .text_wrapping(TextWrapping::NoWrap)
+                            .text_trimming(TextTrimming::CharacterEllipsis)
+                            .max_lines(1),
                     )),
                 )
                 .into()
@@ -1618,6 +1634,7 @@ impl MainWindow {
                                     add_top,
                                     ScrollViewer::new()
                                         .grid_row(1)
+                                        .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
                                         .margin(Thickness::new(0.0, 2.0, 0.0, 6.0))
                                         .content(StackPanel::new().spacing(2.0).children(cards)),
                                 )),
